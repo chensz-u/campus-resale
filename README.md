@@ -2,6 +2,18 @@
 
 校园二手交易平台工程基座，按 `docs/正式文档/00_project_baseline.md` 的技术口径启动：Spring Boot 模块化单体、React 前端、PostgreSQL、Flyway migration、MinIO 对象存储和 Docker Compose。
 
+## My Contribution / 共创说明
+
+本项目为数据库课程团队共创项目。我在项目中主要负责 **卖家端商品发布与内容审核模块**，围绕商品建模、审核治理、搜索能力和 AI 发布辅助完成了以下工作：
+
+- 设计商品核心表与关联结构，将 `goods`、`goods_images`、`goods_tags` 拆分建模，支持多图排序、主图唯一约束和标签扩展。
+- 设计 `status` 与 `audit_status` 双状态机，让商品业务状态和合规审核状态分离，确保只有 `ON_SALE + APPROVED + 非删除` 的商品对外可见。
+- 基于 PostgreSQL `tsvector`、GIN 索引和 `pg_trgm` 设计商品全文搜索能力，并通过数据库触发器自动维护 `search_vector`，减少应用层同步错误。
+- 落地内容审核三表闭环：`forbidden_terms`、`rule_hit_records`、`audit_records`，实现敏感词规则初筛、命中证据留痕和人工审核兜底。
+- 参与 V19-V21 阶段的 AI 发布辅助与治理提醒设计，支持标题/描述优化、分类标签建议、风险扫描、AI 审核提醒通知，以及 buyer/seller 演示闭环。
+
+这部分工作体现了我对数据库 schema 设计、约束与索引、触发器、审核状态机和业务治理闭环的理解，也能作为我数据库课程项目和全栈协作能力的代表案例。
+
 ## Quick Start
 
 ```bash
