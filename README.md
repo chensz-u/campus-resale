@@ -52,6 +52,13 @@ Checks:
 ./scripts/check.sh
 ```
 
+如果本机未安装 Maven，可使用 Docker 运行后端测试。首次下载的 Maven 依赖保存在 Docker volume 中，后续测试会复用缓存：
+
+```powershell
+docker volume create campus-resale-m2
+docker run --rm -v campus-resale-m2:/root/.m2 -v "${PWD}\backend:/workspace" -w /workspace docker.1ms.run/library/maven:3.9-eclipse-temurin-21-alpine mvn -B -s settings.xml test
+```
+
 ## M0 Scope
 
 - `backend/`: Spring Boot base application, configuration loading, module registry, health API and Flyway migrations.
