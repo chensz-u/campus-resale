@@ -2,7 +2,7 @@
 
 校园二手交易平台工程基座，按 `docs/正式文档/00_project_baseline.md` 的技术口径启动：Spring Boot 模块化单体、React 前端、PostgreSQL、Flyway migration、MinIO 对象存储和 Docker Compose。
 
-## My Contribution / 共创说明
+## 团队项目与个人贡献
 
 本项目为数据库课程团队共创项目。我在项目中主要负责 **卖家端商品发布与内容审核模块**，围绕商品建模、审核治理、搜索能力和 AI 发布辅助完成了以下工作：
 
@@ -12,7 +12,12 @@
 - 落地内容审核三表闭环：`forbidden_terms`、`rule_hit_records`、`audit_records`，实现敏感词规则初筛、命中证据留痕和人工审核兜底。
 - 参与 V19-V21 阶段的 AI 发布辅助与治理提醒设计，支持标题/描述优化、分类标签建议、风险扫描、AI 审核提醒通知，以及 buyer/seller 演示闭环。
 
-这部分工作体现了我对数据库 schema 设计、约束与索引、触发器、审核状态机和业务治理闭环的理解，也能作为我数据库课程项目和全栈协作能力的代表案例。
+本仓库保留[团队项目](https://github.com/Dlalmlurn/campus-resale)的提交历史。以下交易与搜索改进基于团队 [nas-prod 版本](https://github.com/Dlalmlurn/campus-resale/commit/1df63ffc05f6b0f060edb688a3a8e8fd4e4b1d30)，由我在个人分支上继续开发和验证。
+
+## 交易与搜索实测
+
+- [订单并发与事务验证](docs/开发指南/订单并发与事务验证.md)记录了 32 个买家同时购买同一件商品时的结果，以及重复下单、支付回调、超时释放和事务回滚的验证方法。
+- [商品搜索与性能评测](docs/开发指南/商品搜索与性能评测.md)使用 PostgreSQL 16 和 10 万条合成商品对比两版搜索。在指定关键词下，首页 20 件商品中标题完全匹配的数量从 2 件增加到 20 件，服务层 P95 从 311 毫秒降至 203 毫秒。
 
 ## Quick Start
 

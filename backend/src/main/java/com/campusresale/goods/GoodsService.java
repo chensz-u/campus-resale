@@ -33,6 +33,7 @@ import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
@@ -137,6 +138,8 @@ public class GoodsService {
         return new PageResponse<>(items, normalizedPage, normalizedPageSize, total);
     }
 
+    /** 同一快照内读取列表和总数，避免并发下架导致同一响应自相矛盾。 */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public PageResponse<GoodsSummary> publicList(
             String keyword,
             Long categoryId,
@@ -151,15 +154,21 @@ public class GoodsService {
         int normalizedPage = normalizePage(page);
         int normalizedPageSize = normalizePageSize(pageSize);
         validatePriceRange(minPrice, maxPrice);
+        String phrase = blankToNull(keyword);
         SearchCriteria criteria = new SearchCriteria(
-                blankToNull(keyword),
+                phrase,
                 categoryId,
                 minPrice,
                 maxPrice,
                 conditionLevel == null || conditionLevel.isBlank() ? null : ConditionLevel.parse(conditionLevel),
                 placeId,
-                normalizeSort(sort)
+                normalizeSort((sort == null || sort.isBlank()) && phrase != null ? "RECOMMENDED" : sort)
         );
+        if (phrase != null) {
+            var matches = goodsRepository.searchPublic(criteria, normalizedPage, normalizedPageSize);
+            return new PageResponse<>(matches.items().stream().map(GoodsRecord::toSummary).toList(),
+                    normalizedPage, normalizedPageSize, matches.total());
+        }
         List<GoodsSummary> items = goodsRepository.listPublic(criteria, normalizedPage, normalizedPageSize)
                 .stream()
                 .map(GoodsRecord::toSummary)

@@ -103,7 +103,7 @@ class OrderServiceTest {
         when(orderRepository.findOrderByIdForUpdate(500L)).thenReturn(Optional.of(order));
         when(goodsRepository.currentOccupiedOrderId(100L)).thenReturn(500L);
         when(orderRepository.findLatestPaymentByOrderForUpdate(500L)).thenReturn(Optional.of(pendingPayment));
-        when(paymentProvider.simulateSuccessfulPayment(pendingPayment)).thenReturn(new PaymentProviderCallback(
+        PaymentProviderCallback callback = new PaymentProviderCallback(
                 "SIMULATED",
                 "SIM-CB-PAY-1",
                 "SIM-TXN-PAY-1",
@@ -112,19 +112,21 @@ class OrderServiceTest {
                 "SUCCEEDED",
                 Instant.parse("2026-06-01T01:00:00Z"),
                 "{\"source\":\"test\"}"
-        ));
-        when(orderRepository.findPaymentByIdForUpdate(900L)).thenReturn(Optional.of(pendingPayment));
+        );
+        when(paymentProvider.simulateSuccessfulPayment(pendingPayment)).thenReturn(callback);
+        when(orderRepository.markPaymentEscrowed(eq(900L), any())).thenReturn(1);
+        when(orderRepository.insertPaymentTransaction(callback)).thenReturn(1);
         when(orderRepository.insertPaymentCallbackIfAbsent(eq(900L), eq("SIMULATED"), eq("SIM-CB-PAY-1"), any(), eq("SUCCEEDED"), any()))
                 .thenReturn(1);
         when(orderRepository.updateOrderStatus(eq(500L), eq(TradeOrderStatus.PENDING_PAYMENT), eq(TradeOrderStatus.PAID_PENDING_MEETUP), any(), eq(false)))
                 .thenReturn(1);
-        when(orderRepository.findLatestPaymentByOrder(500L)).thenReturn(Optional.of(escrowedPayment));
+        when(orderRepository.findPaymentByIdForUpdate(900L)).thenReturn(Optional.of(escrowedPayment));
 
         PaymentResponse response = service.simulatePayment(500L, principal(2L));
 
         assertThat(response.status()).isEqualTo("ESCROWED");
         verify(orderRepository).markPaymentEscrowed(eq(900L), any());
-        verify(orderRepository).insertPaymentTransaction(eq("SIM-TXN-PAY-1"), eq(900L), eq(new BigDecimal("399.00")), any());
+        verify(orderRepository).insertPaymentTransaction(callback);
         verify(notificationService).notifyPaymentSucceeded(2L, 1L, 500L);
     }
 
@@ -156,6 +158,7 @@ class OrderServiceTest {
         when(orderRepository.findOrderByIdForUpdate(500L)).thenReturn(Optional.of(order(TradeOrderStatus.PENDING_PAYMENT)));
         when(orderRepository.updateOrderStatus(eq(500L), eq(TradeOrderStatus.PENDING_PAYMENT), eq(TradeOrderStatus.CANCELLED), any(), eq(true)))
                 .thenReturn(1);
+        when(goodsRepository.releaseReservation(100L, 500L)).thenReturn(1);
 
         int cancelled = service.cancelExpiredPendingPayments();
 

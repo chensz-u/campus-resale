@@ -13,7 +13,7 @@ import {
   Store,
   UserRound
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError } from "./api/client";
 import { getCatalog, getCurrentUser, getPublicGoods, login, logout } from "./api/m1";
 import type { CurrentUser, GoodsSummary } from "./api/types";
@@ -75,7 +75,15 @@ export function App() {
     window.setTimeout(() => setNotice(null), 4200);
   }, []);
 
+  const searchTimer = useRef<number>();
+  const activeSearch = useRef<AbortController>();
+
+  // 手动提交立即执行。筛选条件变化后，旧的结果和错误提示都不能覆盖新搜索。
   const refreshGoods = useCallback(async () => {
+    window.clearTimeout(searchTimer.current);
+    activeSearch.current?.abort();
+    const request = new AbortController();
+    activeSearch.current = request;
     setLoadingGoods(true);
     try {
       const response = await getPublicGoods({
@@ -86,13 +94,14 @@ export function App() {
         conditionLevel,
         placeId,
         sort: marketSort
-      });
+      }, request.signal);
+      if (request.signal.aborted) return;
       setPublicGoods(response.items);
       setGoodsTotal(response.total);
     } catch (error) {
-      notify("error", messageOf(error));
+      if (!request.signal.aborted) notify("error", messageOf(error));
     } finally {
-      setLoadingGoods(false);
+      if (!request.signal.aborted) setLoadingGoods(false);
     }
   }, [categoryId, conditionLevel, marketSort, maxPrice, minPrice, notify, placeId, query]);
 
@@ -118,8 +127,16 @@ export function App() {
   }, [notify]);
 
   useEffect(() => {
-    void refreshGoods();
-  }, [refreshGoods]);
+    if (query.trim()) {
+      searchTimer.current = window.setTimeout(() => void refreshGoods(), 220);
+    } else {
+      void refreshGoods();
+    }
+    return () => {
+      window.clearTimeout(searchTimer.current);
+      activeSearch.current?.abort();
+    };
+  }, [query, refreshGoods]);
 
   useEffect(() => {
     if ((route.name === "orders" || route.name === "order" || route.name === "conversations" || route.name === "conversation" || route.name === "profile" || route.name === "notifications" || route.name === "governance") && authChecked && currentUser === null) {

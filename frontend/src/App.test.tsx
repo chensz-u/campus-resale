@@ -1,5 +1,5 @@
 // 文件功能：覆盖前端主流程路由、权限守卫、商品筛选、后台入口和账号安全交互。
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import type { CurrentUser } from "./api/types";
@@ -68,6 +68,48 @@ describe("App", () => {
     expect(screen.getByText("1")).toBeInTheDocument();
     expect(screen.getByText("件在售商品")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "登录" })).toBeInTheDocument();
+  });
+
+  it("searches only the confirmed text when a Chinese input method pauses mid-composition", async () => {
+    const fetchMock = stubBackend();
+    render(<App />);
+    await screen.findByText("数据库原理教材");
+    const input = screen.getByPlaceholderText("搜索教材、数码、生活用品");
+    fetchMock.mockClear();
+    vi.useFakeTimers();
+    try {
+      fireEvent.compositionStart(input);
+      fireEvent.change(input, { target: { value: "shu'ju" } });
+      fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      expect(fetchMock).not.toHaveBeenCalled();
+      fireEvent.compositionEnd(input, { target: { value: "数据" } });
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(decodeURIComponent(String(fetchMock.mock.calls[0][0]))).toContain("keyword=数据");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the latest search visible when the prior request completes late", async () => {
+    const fetchMock = stubBackend();
+    render(<App />);
+    await screen.findByText("数据库原理教材");
+    let finishOld!: (response: Response) => void;
+    const late = new Promise<Response>(resolve => { finishOld = resolve; });
+    fetchMock.mockImplementationOnce(() => late);
+    const input = screen.getByPlaceholderText("搜索教材、数码、生活用品");
+    fireEvent.change(input, { target: { value: "旧搜索" } });
+    await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => decodeURIComponent(String(url)).includes("旧搜索"))).toBe(true));
+    fireEvent.change(input, { target: { value: "数据库" } });
+    fireEvent.click(screen.getByRole("button", { name: "搜索" }));
+    await screen.findByText("数据库原理教材");
+    await act(async () => {
+      finishOld(await response({ items: [], total: 0, page: 1, pageSize: 20 }));
+    });
+    expect(screen.getByText("数据库原理教材")).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "相关度优先" })).toBeInTheDocument();
   });
 
   it("sends enhanced discovery filters to the goods search API", async () => {

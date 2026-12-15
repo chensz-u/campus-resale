@@ -202,6 +202,30 @@ public class OrderRepository {
         ).stream().findFirst();
     }
 
+    /** 已锁定商品时，只读匹配当前占用及原买家的下单条件，避免反向申请订单锁。 */
+    public Optional<TradeOrderRecord> findMatchingReservation(
+            long goodsId, long buyerId, Long bargainCardId, Long placeId, String placeDetail, Instant meetupTime, String note
+    ) {
+        return jdbcTemplate.query(ORDER_SELECT + """
+                        WHERE g.id = ? AND o.id = g.current_occupied_order_id AND o.buyer_id = ?
+                          AND o.status IN ('PENDING_SELLER_CONFIRM', 'PENDING_PAYMENT', 'PAID_PENDING_MEETUP')
+                          AND o.accepted_bargain_card_id IS NOT DISTINCT FROM ?
+                          AND o.trade_place_id IS NOT DISTINCT FROM ?
+                          AND o.trade_place_detail IS NOT DISTINCT FROM ?
+                          AND o.meetup_time IS NOT DISTINCT FROM ?
+                          AND o.buyer_note IS NOT DISTINCT FROM ?
+                        """, new TradeOrderRowMapper(), goodsId, buyerId, bargainCardId, placeId, placeDetail,
+                meetupTime == null ? null : Timestamp.from(meetupTime), note).stream().findFirst();
+    }
+
+    /** 回调通过支付单定位订单，和支付、取消一样先锁订单，随后才锁支付单。 */
+    public Optional<TradeOrderRecord> findOrderByPaymentForUpdate(long paymentId) {
+        return jdbcTemplate.query(ORDER_SELECT + """
+                        WHERE o.id = (SELECT order_id FROM payment_orders WHERE id = ?)
+                        FOR UPDATE OF o
+                        """, new TradeOrderRowMapper(), paymentId).stream().findFirst();
+    }
+
     public List<TradeOrderRecord> listByParticipant(long userId, TradeOrderStatus status, int page, int pageSize) {
         MapSqlParameterSource params = pageParams(page, pageSize)
                 .addValue("userId", userId);
@@ -263,6 +287,7 @@ public class OrderRepository {
                           AND updated_at <= ?
                         ORDER BY updated_at ASC, id ASC
                         LIMIT ?
+                        FOR UPDATE SKIP LOCKED
                         """,
                 (rs, rowNum) -> rs.getLong("id"),
                 Timestamp.from(paymentStartedBefore),
@@ -422,8 +447,22 @@ public class OrderRepository {
         );
     }
 
-    public void insertPaymentTransaction(String transactionNo, long paymentOrderId, BigDecimal amount, Instant occurredAt) {
-        jdbcTemplate.update("""
+    /** 已托管支付只能重放原渠道回调和原流水，不能复用其他支付单的编号。 */
+    public boolean matchesEscrowedCallback(PaymentProviderCallback callback) {
+        return Boolean.TRUE.equals(jdbcTemplate.queryForObject("""
+                        SELECT EXISTS (
+                            SELECT 1
+                            FROM payment_callback_logs c
+                            JOIN payment_transactions t ON t.payment_order_id = c.payment_order_id
+                            WHERE c.payment_order_id = ? AND c.provider = ? AND c.callback_no = ?
+                              AND t.transaction_no = ? AND t.status = 'SUCCEEDED'
+                        )
+                        """, Boolean.class, callback.paymentOrderId(), callback.provider(),
+                callback.callbackNo(), callback.transactionNo()));
+    }
+
+    public int insertPaymentTransaction(PaymentProviderCallback callback) {
+        return jdbcTemplate.update("""
                         INSERT INTO payment_transactions (
                             payment_order_id,
                             transaction_no,
@@ -433,13 +472,14 @@ public class OrderRepository {
                             occurred_at,
                             raw_summary_json
                         )
-                        VALUES (?, ?, ?, 'SUCCEEDED', 'SIMULATED', ?, '{}'::jsonb)
+                        VALUES (?, ?, ?, 'SUCCEEDED', ?, ?, '{}'::jsonb)
                         ON CONFLICT (transaction_no) DO NOTHING
                         """,
-                paymentOrderId,
-                transactionNo,
-                amount,
-                Timestamp.from(occurredAt)
+                callback.paymentOrderId(),
+                callback.transactionNo(),
+                callback.amount(),
+                callback.provider(),
+                Timestamp.from(callback.occurredAt())
         );
     }
 

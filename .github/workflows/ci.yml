@@ -10,6 +10,23 @@ on:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: campus_test
+          POSTGRES_USER: campus_ci
+          POSTGRES_PASSWORD: campus_local_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U campus_ci -d campus_test"
+          --health-interval 3s --health-timeout 3s --health-retries 20
+    env:
+      CAMPUS_TEST_DB_URL: jdbc:postgresql://127.0.0.1:5432/campus_test
+      CAMPUS_TEST_DB_USER: campus_ci
+      CAMPUS_TEST_DB_PASSWORD: campus_local_ci
+      CAMPUS_SEARCH_BENCHMARK: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4

@@ -31,6 +31,7 @@ export function MarketPage(props: {
   onOpen: (id: number) => void;
   notify: Notify;
 }) {
+  const [composition, setComposition] = useState<string | null>(null);
   const [favoriteIds, setFavoriteIds] = useState<Set<number>>(new Set());
 
   useEffect(() => {
@@ -93,9 +94,17 @@ export function MarketPage(props: {
         <label className="search-field">
           <Search size={18} />
           <input
-            value={props.query}
-            onChange={(event) => props.onQueryChange(event.target.value)}
-            onKeyDown={(event) => event.key === "Enter" && props.onSearch()}
+            value={composition ?? props.query}
+            onCompositionStart={(event) => setComposition(event.currentTarget.value)}
+            onCompositionEnd={(event) => {
+              setComposition(null);
+              props.onQueryChange(event.currentTarget.value);
+            }}
+            onChange={(event) => {
+              if (composition === null) props.onQueryChange(event.target.value);
+              else setComposition(event.target.value);
+            }}
+            onKeyDown={(event) => event.key === "Enter" && !event.nativeEvent.isComposing && props.onSearch()}
             placeholder="搜索教材、数码、生活用品"
           />
         </label>
@@ -133,7 +142,9 @@ export function MarketPage(props: {
           <label className="compact-filter-field">
             <span>排序</span>
             <select value={props.sort} onChange={(event) => props.onSortChange(event.target.value)}>
-              {Object.entries(marketSortLabels).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
+              {Object.entries(marketSortLabels).map(([value, label]) => (
+                <option value={value} key={value}>{value === "RECOMMENDED" && props.query.trim() ? "相关度优先" : label}</option>
+              ))}
             </select>
           </label>
         </div>

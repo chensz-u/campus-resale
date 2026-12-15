@@ -18,7 +18,7 @@ import org.springframework.stereotype.Repository;
 @Repository
 public class GoodsRepository {
 
-    private static final String SUMMARY_SELECT = """
+    private static final String SUMMARY_COLUMNS = """
             SELECT g.id,
                    g.seller_id,
                    seller.nickname AS seller_nickname,
@@ -35,12 +35,19 @@ public class GoodsRepository {
                    g.status,
                    g.audit_status,
                    pi.file_id AS primary_image_file_id,
+            """;
+
+    private static final String DEFAULT_REASON = """
                    CASE
                        WHEN c.code = 'BOOKS' THEN '教材资料匹配你的浏览偏好'
                        WHEN g.published_at >= now() - interval '7 days' THEN '近期上新，适合先看'
                        WHEN g.condition_level IN ('NEW', 'LIKE_NEW') THEN '成色较新，适合优先比较'
                        ELSE '校内闲置，支持线下面交'
-                   END AS recommendation_reason,
+                   END
+            """;
+
+    private static final String SUMMARY_JOIN = """
+                   AS recommendation_reason,
                    g.published_at,
                    g.created_at,
                    g.updated_at
@@ -54,6 +61,26 @@ public class GoodsRepository {
                 ORDER BY gi.is_primary DESC, gi.sort_order, gi.id
                 LIMIT 1
             ) pi ON TRUE
+            """;
+
+    private static final String SUMMARY_SELECT = SUMMARY_COLUMNS + DEFAULT_REASON + SUMMARY_JOIN;
+    private static final String PUBLIC_FILTER =
+            " WHERE g.status = 'ON_SALE' AND g.audit_status = 'APPROVED' AND g.is_deleted = FALSE";
+
+    // 相关度分层只用于有关键词的推荐排序。同一层先看全文相关度，再以发布时间和 ID 稳定分页。
+    private static final String MATCH_LEVEL = """
+            CASE WHEN g.title ILIKE :exact THEN 4
+                 WHEN g.title ILIKE :prefix THEN 3
+                 WHEN g.title ILIKE :phrase THEN 2
+                 WHEN g.search_vector @@ plainto_tsquery('simple', :keyword) THEN 1
+                 ELSE 0 END
+            """;
+    private static final String MATCH_REASON = """
+            CASE page.tier WHEN 4 THEN '标题完全匹配'
+                           WHEN 3 THEN '标题开头匹配'
+                           WHEN 2 THEN '标题包含搜索词'
+                           WHEN 1 THEN '商品全文匹配'
+                           ELSE '商品描述或多个字段匹配' END
             """;
 
     private final JdbcTemplate jdbcTemplate;
@@ -379,24 +406,57 @@ public class GoodsRepository {
     }
 
     public List<GoodsRecord> listPublic(SearchCriteria criteria, int page, int pageSize) {
-        MapSqlParameterSource params = pageParams(page, pageSize);
-        StringBuilder sql = new StringBuilder(SUMMARY_SELECT)
-                .append(" WHERE g.status = 'ON_SALE' AND g.audit_status = 'APPROVED' AND g.is_deleted = FALSE");
-        appendSearchFilters(sql, params, criteria);
-        appendSort(sql, criteria.sort());
-        sql.append(" LIMIT :limit OFFSET :offset");
-        return namedParameterJdbcTemplate.query(sql.toString(), params, new GoodsRecordRowMapper());
+        var params = pageParams(page, pageSize);
+        return namedParameterJdbcTemplate.query(publicPageSql(criteria, params, false), params, new GoodsRecordRowMapper());
+    }
+
+    public record SearchPage(List<GoodsRecord> items, long total) {}
+
+    /** 关键词命中集较贵，利用窗口函数复用同一次过滤。越界空页没有可读总数，才单独计数。 */
+    public SearchPage searchPublic(SearchCriteria criteria, int page, int pageSize) {
+        record Hit(GoodsRecord item, long total) {}
+        var params = pageParams(page, pageSize);
+        var mapper = new GoodsRecordRowMapper();
+        List<Hit> hits = namedParameterJdbcTemplate.query(publicPageSql(criteria, params, true), params,
+                (rs, index) -> new Hit(mapper.mapRow(rs, index), rs.getLong("total_matches")));
+        if (hits.isEmpty()) {
+            return new SearchPage(List.of(), page == 1 ? 0 : countPublic(criteria));
+        }
+        return new SearchPage(hits.stream().map(Hit::item).toList(), hits.getFirst().total());
+    }
+
+    /** 先在商品表取出当前页的 ID，再补充卖家、分类和首图，避免对所有候选逐条查图。 */
+    private String publicPageSql(SearchCriteria criteria, MapSqlParameterSource params, boolean includeTotal) {
+        boolean recommended = "RECOMMENDED".equals(criteria.sort());
+        boolean ranked = recommended && hasKeyword(criteria);
+        StringBuilder ids = new StringBuilder("SELECT g.id");
+        if (includeTotal) ids.append(", COUNT(*) OVER () AS total_matches");
+        if (ranked) {
+            ids.append(", ").append(MATCH_LEVEL).append(" AS tier, ")
+                    .append("ts_rank_cd(g.search_vector, plainto_tsquery('simple', :keyword)) AS score");
+        }
+        ids.append(" FROM goods g");
+        if (recommended && !ranked) {
+            ids.append(" JOIN categories c ON c.id = g.category_id");
+        }
+        ids.append(PUBLIC_FILTER);
+        appendSearchFilters(ids, params, criteria);
+        if (ranked) {
+            ids.append(" ORDER BY tier DESC, score DESC, g.published_at DESC, g.id DESC");
+        } else {
+            appendSort(ids, criteria.sort());
+        }
+        ids.append(" LIMIT :limit OFFSET :offset");
+        // 在分页子查询之后生成序号，用于联表后的显式排序，窗口大小不超过单页。
+        return "WITH page AS MATERIALIZED (SELECT picked.*, row_number() OVER () AS pos FROM ("
+                + ids + ") picked) " + SUMMARY_COLUMNS + (includeTotal ? "page.total_matches, " : "")
+                + (ranked ? MATCH_REASON : DEFAULT_REASON) + SUMMARY_JOIN
+                + " JOIN page ON page.id = g.id ORDER BY page.pos";
     }
 
     public long countPublic(SearchCriteria criteria) {
-        MapSqlParameterSource params = new MapSqlParameterSource();
-        StringBuilder sql = new StringBuilder("""
-                SELECT COUNT(*)
-                FROM goods g
-                WHERE g.status = 'ON_SALE'
-                  AND g.audit_status = 'APPROVED'
-                  AND g.is_deleted = FALSE
-                """);
+        var params = new MapSqlParameterSource();
+        var sql = new StringBuilder("SELECT COUNT(*) FROM goods g").append(PUBLIC_FILTER);
         appendSearchFilters(sql, params, criteria);
         return count(sql.toString(), params);
     }
@@ -439,17 +499,35 @@ public class GoodsRepository {
         }
     }
 
+    private static boolean hasKeyword(SearchCriteria criteria) {
+        return criteria.keyword() != null && !criteria.keyword().isBlank();
+    }
+
+    // LIKE 的通配符只由查询构造器添加，保留商品型号、折扣中的下划线、百分号和反斜杠。
+    private static String literal(String value) {
+        return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+    }
+
     private void appendSearchFilters(StringBuilder sql, MapSqlParameterSource params, SearchCriteria criteria) {
-        if (criteria.keyword() != null && !criteria.keyword().isBlank()) {
-            sql.append("""
-                     AND (
-                        g.search_vector @@ plainto_tsquery('simple', :keyword)
-                        OR g.title ILIKE :keywordLike
-                        OR g.description ILIKE :keywordLike
-                     )
-                    """);
-            params.addValue("keyword", criteria.keyword().trim());
-            params.addValue("keywordLike", "%" + criteria.keyword().trim() + "%");
+        if (hasKeyword(criteria)) {
+            String phrase = criteria.keyword().strip();
+            String exact = literal(phrase);
+            params.addValue("keyword", phrase).addValue("exact", exact)
+                    .addValue("prefix", exact + "%").addValue("phrase", "%" + exact + "%");
+            // 纯文本全文查询没有中文分词。按空白切出的每个词均需在标题或描述中出现。
+            boolean special = phrase.contains("%") || phrase.contains("_") || phrase.contains("\\");
+            sql.append(" AND (");
+            if (!special) {
+                sql.append("g.search_vector @@ plainto_tsquery('simple', :keyword) OR ");
+            }
+            String[] terms = phrase.split("(?U)\\s+", 8);
+            for (int i = 0; i < terms.length; i++) {
+                if (i > 0) sql.append(" AND ");
+                String key = "term" + i;
+                sql.append("(g.title ILIKE :").append(key).append(" OR g.description ILIKE :").append(key).append(")");
+                params.addValue(key, "%" + literal(terms[i]) + "%");
+            }
+            sql.append(")");
         }
         if (criteria.categoryId() != null) {
             sql.append(" AND g.category_id = :categoryId");

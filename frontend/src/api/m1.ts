@@ -51,8 +51,8 @@ export async function getCatalog() {
   return { categories, tags, places };
 }
 
-export function getPublicGoods(filters: Record<string, string | number | null | undefined> = {}) {
-  return apiRequest<PageResponse<GoodsSummary>>(`/api/goods${queryString(filters)}`);
+export function getPublicGoods(filters: Record<string, string | number | null | undefined> = {}, signal?: AbortSignal) {
+  return apiRequest<PageResponse<GoodsSummary>>(`/api/goods${queryString(filters)}`, { signal });
 }
 
 export function getGoodsDetail(id: number) {

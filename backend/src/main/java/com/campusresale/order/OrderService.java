@@ -18,6 +18,7 @@ import com.campusresale.order.OrderRequests.DecideRefundRequest;
 import com.campusresale.order.OrderRequests.ReasonRequest;
 import com.campusresale.order.OrderRequests.RefundRequest;
 import com.campusresale.order.OrderRequests.ReviewRequest;
+import com.campusresale.platform.api.ApiException;
 import com.campusresale.platform.api.ApiExceptions;
 import com.campusresale.platform.api.PageResponse;
 import com.campusresale.platform.audit.AuditLogRepository;
@@ -32,6 +33,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -91,6 +93,17 @@ public class OrderService {
         if (goods.sellerId() == buyer.id()) {
             throw ApiExceptions.conflict("不能购买自己发布的商品", Map.of("goodsId", goodsId));
         }
+        Long placeId = request.tradePlaceId() == null ? goods.tradePlaceId() : request.tradePlaceId();
+        String placeDetail = optionalTrimmed(
+                request.tradePlaceDetail() == null ? goods.tradePlaceDetail() : request.tradePlaceDetail(),
+                255, "tradePlaceDetail", "面交地点补充最多 255 个字符");
+        String note = optionalTrimmed(request.note(), MAX_NOTE_LENGTH, "note", "订单备注最多 500 个字符");
+        if (goods.status() == GoodsStatus.RESERVED && goods.auditStatus() == GoodsAuditStatus.APPROVED) {
+            return orderRepository.findMatchingReservation(goodsId, buyer.id(), request.acceptedBargainCardId(),
+                            placeId, placeDetail, request.meetupTime(), note)
+                    .map(OrderResponse::from)
+                    .orElseThrow(() -> ApiExceptions.conflict("商品已被占用或下单条件已变更", Map.of("goodsId", goodsId)));
+        }
         if (goods.status() != GoodsStatus.ON_SALE || goods.auditStatus() != GoodsAuditStatus.APPROVED) {
             throw ApiExceptions.conflict("商品当前不可下单", Map.of("status", goods.status().name()));
         }
@@ -102,7 +115,6 @@ public class OrderService {
         AcceptedBargainQuote quote = request.acceptedBargainCardId() == null
                 ? null
                 : conversationService.validateAcceptedBargainForOrder(goodsId, buyer.id(), request.acceptedBargainCardId());
-        String note = optionalTrimmed(request.note(), MAX_NOTE_LENGTH, "note", "订单备注最多 500 个字符");
         long orderId = orderRepository.createOrder(new OrderWriteData(
                 generateNo("ORD"),
                 goodsId,
@@ -112,13 +124,8 @@ public class OrderService {
                 goods.sellerId(),
                 quote == null ? goods.listPrice() : quote.amount(),
                 TradeOrderStatus.PENDING_SELLER_CONFIRM,
-                request.tradePlaceId() == null ? goods.tradePlaceId() : request.tradePlaceId(),
-                optionalTrimmed(
-                        request.tradePlaceDetail() == null ? goods.tradePlaceDetail() : request.tradePlaceDetail(),
-                        255,
-                        "tradePlaceDetail",
-                        "面交地点补充最多 255 个字符"
-                ),
+                placeId,
+                placeDetail,
                 request.meetupTime(),
                 note,
                 now
@@ -183,7 +190,7 @@ public class OrderService {
                 reason(request, "卖家拒绝订单"),
                 true
         );
-        goodsRepository.releaseReservation(order.goodsId(), order.id());
+        releaseReservation(order);
         return loadOrderResponse(orderId);
     }
 
@@ -203,11 +210,12 @@ public class OrderService {
                 reason(request, "买家取消订单"),
                 true
         );
-        goodsRepository.releaseReservation(order.goodsId(), order.id());
+        orderRepository.closeActivePaymentsByOrder(order.id(), Instant.now());
+        releaseReservation(order);
         return loadOrderResponse(orderId);
     }
 
-    @Transactional
+    @Transactional(noRollbackFor = PaymentExpiredException.class)
     public PaymentResponse simulatePayment(long orderId, CurrentPrincipal buyer) {
         TradeOrderRecord order = lockedOrder(orderId);
         requireBuyer(order, buyer);
@@ -216,15 +224,7 @@ public class OrderService {
                     .map(PaymentResponse::from)
                     .orElseThrow(() -> ApiExceptions.conflict("订单支付状态不一致", Map.of("orderId", order.id())));
         }
-        requireStatus(order, TradeOrderStatus.PENDING_PAYMENT, "订单当前不能支付");
-        if (isPaymentTimedOut(order, Instant.now())) {
-            cancelExpiredPendingPayment(order);
-            throw ApiExceptions.conflict("订单待付款已超过 15 分钟，已自动取消", Map.of("orderId", order.id()));
-        }
-        Long occupiedOrderId = goodsRepository.currentOccupiedOrderId(order.goodsId());
-        if (!Long.valueOf(order.id()).equals(occupiedOrderId)) {
-            throw ApiExceptions.conflict("商品占用状态不一致，暂不能支付", Map.of("orderId", order.id()));
-        }
+        requirePayable(order);
 
         Instant now = Instant.now();
         PaymentOrderRecord payment = orderRepository.findLatestPaymentByOrderForUpdate(order.id())
@@ -234,17 +234,39 @@ public class OrderService {
                             .filter(record -> record.id() == paymentId)
                             .orElseThrow(ApiExceptions::internalError);
                 });
-        processPaymentCallback(paymentProvider.simulateSuccessfulPayment(payment), buyer.id());
-        return orderRepository.findLatestPaymentByOrder(order.id())
-                .map(PaymentResponse::from)
-                .orElseThrow(ApiExceptions::internalError);
+        return applyPaymentCallback(order, payment, paymentProvider.simulateSuccessfulPayment(payment), buyer.id());
     }
 
-    @Transactional
+    @Transactional(noRollbackFor = PaymentExpiredException.class)
     public PaymentResponse processPaymentCallback(PaymentProviderCallback callback, Long operatorUserId) {
+        TradeOrderRecord order = orderRepository.findOrderByPaymentForUpdate(callback.paymentOrderId())
+                .orElseThrow(() -> ApiExceptions.notFound("支付单不存在"));
         PaymentOrderRecord payment = orderRepository.findPaymentByIdForUpdate(callback.paymentOrderId())
                 .orElseThrow(() -> ApiExceptions.notFound("支付单不存在"));
-        TradeOrderRecord order = lockedOrder(payment.orderId());
+        if (payment.status() != PaymentOrderStatus.ESCROWED) {
+            requirePayable(order);
+        }
+        return applyPaymentCallback(order, payment, callback, operatorUserId);
+    }
+
+    /** 模拟支付和独立回调共享一条入账路径。调用者已按相同顺序锁定订单和支付单。 */
+    private PaymentResponse applyPaymentCallback(
+            TradeOrderRecord order, PaymentOrderRecord payment, PaymentProviderCallback callback, Long operatorUserId
+    ) {
+        if (payment.orderId() != order.id() || callback.paymentOrderId() != payment.id()
+                || !payment.provider().equals(callback.provider()) || !"SUCCEEDED".equals(callback.status())) {
+            throw ApiExceptions.conflict("支付回调与支付单不一致", Map.of("paymentOrderId", payment.id()));
+        }
+        if (callback.amount() == null || callback.amount().compareTo(payment.amount()) != 0
+                || payment.amount().compareTo(order.frozenAmount()) != 0) {
+            throw ApiExceptions.conflict("支付回调金额与订单冻结金额不一致", Map.of("paymentOrderId", payment.id()));
+        }
+        if (payment.status() == PaymentOrderStatus.ESCROWED) {
+            if (!orderRepository.matchesEscrowedCallback(callback)) {
+                throw ApiExceptions.conflict("回调编号或流水与原支付不一致", Map.of("paymentOrderId", payment.id()));
+            }
+            return PaymentResponse.from(payment);
+        }
         int inserted = orderRepository.insertPaymentCallbackIfAbsent(
                 payment.id(),
                 callback.provider(),
@@ -253,28 +275,19 @@ public class OrderService {
                 callback.status(),
                 callback.occurredAt()
         );
-        if (inserted == 0 || payment.status() == PaymentOrderStatus.ESCROWED) {
-            return PaymentResponse.from(payment);
+        if (inserted != 1) {
+            throw ApiExceptions.conflict("支付回调编号已被使用", Map.of("paymentOrderId", payment.id()));
         }
-        if (!"SUCCEEDED".equals(callback.status())) {
-            throw ApiExceptions.conflict("模拟支付回调状态不支持", Map.of("status", callback.status()));
+        if (orderRepository.markPaymentEscrowed(payment.id(), callback.occurredAt()) != 1) {
+            throw ApiExceptions.conflict("支付单当前不能托管", Map.of("paymentOrderId", payment.id()));
         }
-        if (callback.amount().compareTo(payment.amount()) != 0) {
-            throw ApiExceptions.conflict("支付回调金额与支付单不一致", Map.of("paymentOrderId", payment.id()));
+        if (orderRepository.insertPaymentTransaction(callback) != 1) {
+            throw ApiExceptions.conflict("支付流水号已被使用", Map.of("paymentOrderId", payment.id()));
         }
-        orderRepository.markPaymentEscrowed(payment.id(), callback.occurredAt());
-        orderRepository.insertPaymentTransaction(
-                callback.transactionNo(),
-                payment.id(),
-                payment.amount(),
-                callback.occurredAt()
-        );
-        if (order.status() == TradeOrderStatus.PENDING_PAYMENT) {
-            transitionOrder(order, TradeOrderStatus.PAID_PENDING_MEETUP, "PAYMENT_ESCROWED", operatorUserId, null, null, false);
-            notificationService.notifyPaymentSucceeded(order.buyerId(), order.sellerId(), order.id());
-        }
+        transitionOrder(order, TradeOrderStatus.PAID_PENDING_MEETUP, "PAYMENT_ESCROWED", operatorUserId, null, null, false);
+        notificationService.notifyPaymentSucceeded(order.buyerId(), order.sellerId(), order.id());
         auditLogRepository.recordOperation(null, "PAYMENT_CALLBACK_PROCESSED", "PAYMENT", payment.id(), null, callback, null, null, null, null, "SUCCESS", "SYSTEM");
-        return orderRepository.findLatestPaymentByOrder(order.id())
+        return orderRepository.findPaymentByIdForUpdate(payment.id())
                 .map(PaymentResponse::from)
                 .orElseThrow(ApiExceptions::internalError);
     }
@@ -705,8 +718,31 @@ public class OrderService {
     }
 
     private boolean isPaymentTimedOut(TradeOrderRecord order, Instant now) {
-        return order.updatedAt().plusSeconds(PAYMENT_TIMEOUT_SECONDS).isBefore(now)
-                || order.updatedAt().plusSeconds(PAYMENT_TIMEOUT_SECONDS).equals(now);
+        return !now.isBefore(order.updatedAt().plusSeconds(PAYMENT_TIMEOUT_SECONDS));
+    }
+
+    /** 仅在超时取消已全部完成时提交变更并向调用方返回 409，其他异常仍整笔回滚。 */
+    private static final class PaymentExpiredException extends ApiException {
+        private PaymentExpiredException(long orderId) {
+            super(HttpStatus.CONFLICT, "CONFLICT", "订单待付款已超过 15 分钟，已自动取消", Map.of("orderId", orderId));
+        }
+    }
+
+    private void requirePayable(TradeOrderRecord order) {
+        requireStatus(order, TradeOrderStatus.PENDING_PAYMENT, "订单当前不能支付");
+        if (isPaymentTimedOut(order, Instant.now())) {
+            cancelExpiredPendingPayment(order);
+            throw new PaymentExpiredException(order.id());
+        }
+        if (!Long.valueOf(order.id()).equals(goodsRepository.currentOccupiedOrderId(order.goodsId()))) {
+            throw ApiExceptions.conflict("商品占用状态不一致，暂不能支付", Map.of("orderId", order.id()));
+        }
+    }
+
+    private void releaseReservation(TradeOrderRecord order) {
+        if (goodsRepository.releaseReservation(order.goodsId(), order.id()) != 1) {
+            throw ApiExceptions.conflict("商品占用状态不一致，无法释放", Map.of("orderId", order.id()));
+        }
     }
 
     private void cancelExpiredPendingPayment(TradeOrderRecord order) {
@@ -719,8 +755,8 @@ public class OrderService {
                 "待付款超过 15 分钟自动取消",
                 true
         );
-        goodsRepository.releaseReservation(order.goodsId(), order.id());
         orderRepository.closeActivePaymentsByOrder(order.id(), Instant.now());
+        releaseReservation(order);
     }
 
     private void requireParticipant(TradeOrderRecord order, CurrentPrincipal principal) {
@@ -805,7 +841,7 @@ public class OrderService {
             }
             orderRepository.markSettlementClosedByOrder(order.id(), "全额退款完成，关闭结算", Instant.now());
             if (refund.statusBeforeRefund() == TradeOrderStatus.PAID_PENDING_MEETUP) {
-                goodsRepository.releaseReservation(order.goodsId(), order.id());
+                releaseReservation(order);
             }
         } else {
             BigDecimal remaining = payment.amount().subtract(completedRefundAmount).setScale(2, RoundingMode.HALF_UP);
